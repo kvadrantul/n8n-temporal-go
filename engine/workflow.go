@@ -15,12 +15,37 @@ import (
 
 // RunN8NWorkflow is the "Super Workflow" — a single Temporal Workflow function
 // that interprets an n8n manifest by traversing its node graph and dispatching
-// each node according to its type: logic (pure Go), wait (Sleep), or activity.
+// each node according to its type: logic, wait, child workflow, or activity.
+// Uses default engine configuration.
 func RunN8NWorkflow(ctx workflow.Context, wf manifest.Workflow) (*ExecutionResult, error) {
+	return runWorkflow(ctx, wf, DefaultEngineConfig())
+}
+
+// NewWorkflowFunc creates a workflow function with custom engine configuration.
+// The config is captured at registration time via closure (Temporal-safe).
+//
+// Usage:
+//
+//	w.RegisterWorkflowWithOptions(
+//	    engine.NewWorkflowFunc(cfg),
+//	    workflow.RegisterOptions{Name: "RunN8NWorkflow"},
+//	)
+func NewWorkflowFunc(cfg *EngineConfig) func(workflow.Context, manifest.Workflow) (*ExecutionResult, error) {
+	return func(ctx workflow.Context, wf manifest.Workflow) (*ExecutionResult, error) {
+		return runWorkflow(ctx, wf, cfg)
+	}
+}
+
+// runWorkflow is the core interpreter loop.
+func runWorkflow(ctx workflow.Context, wf manifest.Workflow, cfg *EngineConfig) (*ExecutionResult, error) {
 	logger := workflow.GetLogger(ctx)
 	logger.Info("Starting n8n workflow", "name", wf.Name, "id", wf.ID)
 
-	// 1. Build the DAG from manifest connections.
+	if cfg == nil {
+		cfg = DefaultEngineConfig()
+	}
+
+	// 1. Build the graph from manifest connections.
 	g, err := dag.BuildGraph(&wf)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: build graph: %w", err)
@@ -82,17 +107,29 @@ func RunN8NWorkflow(ctx workflow.Context, wf manifest.Workflow) (*ExecutionResul
 		// Dispatch based on node category.
 		var outputData [][]manifest.NodeExecutionData
 
-		category := ClassifyNode(node.Type)
+		category := classifyNodeWithConfig(node.Type, cfg.DispatchConfig)
 		switch category {
 		case CategoryLogic:
 			outputData, err = executeLogicNode(node, resolvedParams, inputData, walker, state)
 		case CategoryWait:
 			outputData, err = executeWaitNode(ctx, node, resolvedParams, inputData)
+		case CategoryChildWorkflow:
+			outputData, err = executeChildWorkflowNode(ctx, node, resolvedParams, inputData, cfg)
 		case CategoryActivity:
-			outputData, err = executeActivityNode(ctx, node, resolvedParams, inputData)
+			outputData, err = executeActivityNode(ctx, node, resolvedParams, inputData, cfg)
 		}
 
 		if err != nil {
+			// StopAndError sentinel: stop workflow with user-defined error message.
+			if stopErr, ok := err.(*StopAndErrorResult); ok {
+				state.SetNodeError(nodeName, stopErr)
+				return &ExecutionResult{
+					Status:         "error",
+					NodeOutputs:    state.NodeOutputs,
+					ExecutionOrder: state.ExecutionOrder,
+					Errors:         state.Errors,
+				}, nil
+			}
 			if handleErr := handleNodeError(node, state, walker, err); handleErr != nil {
 				return nil, handleErr
 			}
@@ -147,6 +184,30 @@ func executeLogicNode(
 		"n8n-nodes-base.scheduleTrigger":
 		return ExecuteTriggerNode(), nil
 
+	case "n8n-nodes-base.filter":
+		return ExecuteFilterNode(params, inputData)
+
+	case "n8n-nodes-base.set":
+		return ExecuteSetNode(params, inputData)
+
+	case "n8n-nodes-base.itemLists":
+		return ExecuteItemListsNode(params, inputData)
+
+	case "n8n-nodes-base.compareDatasets":
+		inputs := assembleMergeInputs(walker, node.Name)
+		return ExecuteCompareDatasets(params, inputs)
+
+	case "n8n-nodes-base.splitInBatches":
+		return ExecuteSplitInBatches(params, inputData, walker, node.Name)
+
+	case "n8n-nodes-base.stopAndError":
+		return ExecuteStopAndError(params)
+
+	case "n8n-nodes-base.executeWorkflow":
+		// ExecuteWorkflow is handled specially — it's a logic node that
+		// invokes a child workflow. This will be wired in Phase 5.
+		return ExecuteNoOpNode(inputData), nil
+
 	default:
 		// Unknown logic node — treat as passthrough.
 		return ExecuteNoOpNode(inputData), nil
@@ -160,7 +221,6 @@ func executeWaitNode(
 	params map[string]interface{},
 	inputData []manifest.NodeExecutionData,
 ) ([][]manifest.NodeExecutionData, error) {
-	// Extract wait amount from parameters.
 	duration := extractWaitDuration(params)
 
 	if err := workflow.Sleep(ctx, duration); err != nil {
@@ -171,17 +231,66 @@ func executeWaitNode(
 	return [][]manifest.NodeExecutionData{inputData}, nil
 }
 
+// executeChildWorkflowNode dispatches via workflow.ExecuteChildWorkflow.
+// This integrates with the existing platform where each step is a child workflow.
+func executeChildWorkflowNode(
+	ctx workflow.Context,
+	node *manifest.Node,
+	params map[string]interface{},
+	inputData []manifest.NodeExecutionData,
+	cfg *EngineConfig,
+) ([][]manifest.NodeExecutionData, error) {
+	if cfg.DispatchConfig == nil {
+		return nil, fmt.Errorf("child workflow dispatch: no dispatch config for node %q", node.Name)
+	}
+
+	cwCfg, ok := cfg.DispatchConfig.ChildWorkflowTypes[node.Type]
+	if !ok {
+		return nil, fmt.Errorf("child workflow dispatch: node type %q not configured", node.Type)
+	}
+
+	childOpts := workflow.ChildWorkflowOptions{
+		RetryPolicy: buildRetryPolicy(node),
+	}
+	if cwCfg.TaskQueue != "" {
+		childOpts.TaskQueue = cwCfg.TaskQueue
+	}
+	childCtx := workflow.WithChildOptions(ctx, childOpts)
+
+	input := registry.ActivityInput{
+		NodeType:    node.Type,
+		NodeName:    node.Name,
+		Parameters:  params,
+		Credentials: node.Credentials,
+		InputData:   inputData,
+	}
+
+	var output registry.ActivityOutput
+	err := workflow.ExecuteChildWorkflow(childCtx, cwCfg.WorkflowName, input).Get(childCtx, &output)
+	if err != nil {
+		return nil, fmt.Errorf("child workflow %q (%s): %w", node.Name, cwCfg.WorkflowName, err)
+	}
+
+	return output.Data, nil
+}
+
 // executeActivityNode dispatches via workflow.ExecuteActivity.
 func executeActivityNode(
 	ctx workflow.Context,
 	node *manifest.Node,
 	params map[string]interface{},
 	inputData []manifest.NodeExecutionData,
+	cfg *EngineConfig,
 ) ([][]manifest.NodeExecutionData, error) {
 	activityName := registry.ActivityNameFor(node.Type)
 
+	timeout := cfg.DefaultActivityTimeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+
 	actOpts := workflow.ActivityOptions{
-		StartToCloseTimeout: 60 * time.Second,
+		StartToCloseTimeout: timeout,
 		RetryPolicy:         buildRetryPolicy(node),
 	}
 	actCtx := workflow.WithActivityOptions(ctx, actOpts)
@@ -229,7 +338,6 @@ func handleNodeError(
 				"message": fmt.Sprintf("Node %q failed: %s", node.Name, err.Error()),
 			},
 		}
-		// Typically the error output is the last one.
 		emptyOutput := [][]manifest.NodeExecutionData{{}, {errorItem}}
 		state.SetNodeOutput(node.Name, emptyOutput)
 		walker.EnqueueSuccessors(node.Name, emptyOutput)
@@ -238,7 +346,6 @@ func handleNodeError(
 	default:
 		// "stopWorkflow" or no setting — propagate the error.
 		if node.ContinueOnFail {
-			// Legacy continueOnFail — produce error item on regular output.
 			errorItem := manifest.NodeExecutionData{
 				JSON: map[string]interface{}{
 					"error": err.Error(),
@@ -254,7 +361,6 @@ func handleNodeError(
 
 // assembleInputData collects data from all upstream nodes for a given node.
 func assembleInputData(walker *dag.Walker, nodeName string) []manifest.NodeExecutionData {
-	// Primary input is at index 0.
 	data := walker.GetWaitingInput(nodeName, 0)
 	if len(data) > 0 {
 		return data
@@ -265,7 +371,7 @@ func assembleInputData(walker *dag.Walker, nodeName string) []manifest.NodeExecu
 // assembleMergeInputs collects inputs from all input indices for a merge node.
 func assembleMergeInputs(walker *dag.Walker, nodeName string) map[int][]manifest.NodeExecutionData {
 	inputs := make(map[int][]manifest.NodeExecutionData)
-	for idx := 0; idx < 10; idx++ { // Reasonable max of 10 inputs.
+	for idx := 0; idx < 10; idx++ {
 		data := walker.GetWaitingInput(nodeName, idx)
 		if data == nil {
 			break
@@ -308,7 +414,6 @@ func buildRetryPolicy(node *manifest.Node) *temporal.RetryPolicy {
 
 // extractWaitDuration parses the wait duration from node parameters.
 func extractWaitDuration(params map[string]interface{}) time.Duration {
-	// n8n Wait node supports various units.
 	amount := 1.0
 	unit := "seconds"
 

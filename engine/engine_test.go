@@ -275,6 +275,77 @@ func TestClassifyNode(t *testing.T) {
 	}
 }
 
+func TestClassifyNode_WithChildWorkflowConfig(t *testing.T) {
+	dc := &DispatchConfig{
+		ChildWorkflowTypes: map[string]ChildWorkflowConfig{
+			"n8n-nodes-base.httpRequest": {WorkflowName: "HttpRequestWorkflow"},
+			"custom.myIntegration":       {WorkflowName: "MyIntegrationWF", TaskQueue: "integrations"},
+		},
+	}
+
+	// Logic nodes remain logic regardless of config.
+	if got := classifyNodeWithConfig("n8n-nodes-base.if", dc); got != CategoryLogic {
+		t.Errorf("If node should be Logic, got %d", got)
+	}
+
+	// Wait nodes remain wait regardless of config.
+	if got := classifyNodeWithConfig("n8n-nodes-base.wait", dc); got != CategoryWait {
+		t.Errorf("Wait node should be Wait, got %d", got)
+	}
+
+	// Configured types become child workflows.
+	if got := classifyNodeWithConfig("n8n-nodes-base.httpRequest", dc); got != CategoryChildWorkflow {
+		t.Errorf("httpRequest should be ChildWorkflow with config, got %d", got)
+	}
+	if got := classifyNodeWithConfig("custom.myIntegration", dc); got != CategoryChildWorkflow {
+		t.Errorf("myIntegration should be ChildWorkflow with config, got %d", got)
+	}
+
+	// Unconfigured types fall back to activity.
+	if got := classifyNodeWithConfig("n8n-nodes-base.code", dc); got != CategoryActivity {
+		t.Errorf("code should be Activity (not in config), got %d", got)
+	}
+
+	// Without config, same types are activity.
+	if got := classifyNodeWithConfig("n8n-nodes-base.httpRequest", nil); got != CategoryActivity {
+		t.Errorf("httpRequest should be Activity without config, got %d", got)
+	}
+}
+
+func TestEngineConfig_Defaults(t *testing.T) {
+	cfg := DefaultEngineConfig()
+	if cfg.MaxLoopIterations != 1000 {
+		t.Errorf("expected max loop 1000, got %d", cfg.MaxLoopIterations)
+	}
+	if cfg.DefaultActivityTimeout.Seconds() != 60 {
+		t.Errorf("expected 60s timeout, got %v", cfg.DefaultActivityTimeout)
+	}
+	if cfg.DispatchConfig != nil {
+		t.Error("expected nil dispatch config by default")
+	}
+}
+
+func TestEngineConfig_Options(t *testing.T) {
+	dc := &DispatchConfig{
+		ChildWorkflowTypes: map[string]ChildWorkflowConfig{
+			"test": {WorkflowName: "TestWF"},
+		},
+	}
+	cfg := applyOptions(
+		WithDispatchConfig(dc),
+		WithMaxLoopIterations(500),
+	)
+	if cfg.MaxLoopIterations != 500 {
+		t.Errorf("expected 500, got %d", cfg.MaxLoopIterations)
+	}
+	if cfg.DispatchConfig == nil {
+		t.Fatal("expected dispatch config")
+	}
+	if _, ok := cfg.DispatchConfig.ChildWorkflowTypes["test"]; !ok {
+		t.Error("expected 'test' in child workflow types")
+	}
+}
+
 func TestIsTriggerNode(t *testing.T) {
 	if !IsTriggerNode("n8n-nodes-base.manualTrigger") {
 		t.Error("manualTrigger should be a trigger")

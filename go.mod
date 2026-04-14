@@ -3,7 +3,6 @@ module github.com/n8n-temporal-go
 go 1.25.1
 
 require (
-	github.com/dominikbraun/graph v0.23.0
 	github.com/tidwall/gjson v1.18.0
 	go.temporal.io/sdk v1.42.0
 )

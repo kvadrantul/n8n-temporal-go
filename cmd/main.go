@@ -8,6 +8,7 @@ import (
 
 	"go.temporal.io/sdk/client"
 
+	"github.com/n8n-temporal-go/engine"
 	"github.com/n8n-temporal-go/manifest"
 	engineworker "github.com/n8n-temporal-go/worker"
 )
@@ -34,8 +35,17 @@ func main() {
 	}
 }
 
+func getTemporalAddress() string {
+	if addr := os.Getenv("TEMPORAL_ADDRESS"); addr != "" {
+		return addr
+	}
+	return "localhost:7233"
+}
+
 func runWorker() {
-	w, c, err := engineworker.New(engineworker.Config{})
+	w, c, err := engineworker.New(engineworker.Config{
+		TemporalAddress: getTemporalAddress(),
+	})
 	if err != nil {
 		log.Fatalf("Failed to create worker: %v", err)
 	}
@@ -61,7 +71,7 @@ func runWorkflow(jsonFile string) {
 
 	// Connect to Temporal.
 	c, err := client.Dial(client.Options{
-		HostPort: "localhost:7233",
+		HostPort: getTemporalAddress(),
 	})
 	if err != nil {
 		log.Fatalf("Failed to connect to Temporal: %v", err)
@@ -74,7 +84,7 @@ func runWorkflow(jsonFile string) {
 		TaskQueue: engineworker.DefaultTaskQueue,
 	}
 
-	we, err := c.ExecuteWorkflow(context.Background(), opts, engineworker.WorkflowName, *wf)
+	we, err := c.ExecuteWorkflow(context.Background(), opts, engine.DefaultWorkflowName, *wf)
 	if err != nil {
 		log.Fatalf("Failed to start workflow: %v", err)
 	}

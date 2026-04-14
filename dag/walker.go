@@ -3,15 +3,24 @@ package dag
 import (
 	"sort"
 
-	"github.com/dominikbraun/graph"
 	"github.com/n8n-temporal-go/manifest"
 )
+
+// LoopControllerState tracks the state of a SplitInBatches loop.
+type LoopControllerState struct {
+	AllItems           []manifest.NodeExecutionData
+	BatchSize          int
+	CurrentBatch       int
+	TotalBatches       int
+	AccumulatedResults []manifest.NodeExecutionData
+}
 
 // Walker performs a data-driven BFS traversal of the workflow graph.
 // Unlike a static topological sort, it only enqueues nodes whose inputs
 // have actually received data — naturally skipping dead branches.
+// Supports loops via SplitInBatches back-edge detection and re-execution.
 type Walker struct {
-	graph      graph.Graph[string, string]
+	graph      *DiGraph
 	workflow   *manifest.Workflow
 	nodeByName map[string]*manifest.Node
 
@@ -33,10 +42,27 @@ type Walker struct {
 
 	// skipped tracks nodes known to be on dead branches.
 	skipped map[string]bool
+
+	// executionCount tracks how many times each node has been executed (for loops).
+	executionCount map[string]int
+
+	// loopState tracks SplitInBatches loop controller state.
+	loopState map[string]*LoopControllerState
+
+	// loopBodyNodes maps SplitInBatches node name -> set of nodes in its loop body.
+	loopBodyNodes map[string]map[string]bool
+
+	// maxIterations is a safety guard for loops (default 1000).
+	maxIterations int
 }
 
 // NewWalker creates a walker for the given graph and workflow.
-func NewWalker(g graph.Graph[string, string], wf *manifest.Workflow) *Walker {
+func NewWalker(g *DiGraph, wf *manifest.Workflow) *Walker {
+	return NewWalkerWithMaxIterations(g, wf, 1000)
+}
+
+// NewWalkerWithMaxIterations creates a walker with a custom iteration limit.
+func NewWalkerWithMaxIterations(g *DiGraph, wf *manifest.Workflow, maxIterations int) *Walker {
 	nodeByName := make(map[string]*manifest.Node, len(wf.Nodes))
 	for i := range wf.Nodes {
 		nodeByName[wf.Nodes[i].Name] = &wf.Nodes[i]
@@ -54,7 +80,7 @@ func NewWalker(g graph.Graph[string, string], wf *manifest.Workflow) *Walker {
 		}
 	}
 
-	return &Walker{
+	w := &Walker{
 		graph:          g,
 		workflow:        wf,
 		nodeByName:     nodeByName,
@@ -63,15 +89,61 @@ func NewWalker(g graph.Graph[string, string], wf *manifest.Workflow) *Walker {
 		processed:      make(map[string]bool),
 		enqueued:       make(map[string]bool),
 		skipped:        make(map[string]bool),
+		executionCount: make(map[string]int),
+		loopState:      make(map[string]*LoopControllerState),
+		loopBodyNodes:  make(map[string]map[string]bool),
+		maxIterations:  maxIterations,
+	}
+
+	// Pre-compute loop body nodes for each SplitInBatches.
+	w.computeLoopBodies()
+
+	return w
+}
+
+// computeLoopBodies identifies loop body nodes for each SplitInBatches node.
+// Loop body = all nodes reachable from SplitInBatches output[1] via forward edges,
+// stopping before re-entering the SplitInBatches itself.
+func (w *Walker) computeLoopBodies() {
+	for name, v := range w.graph.vertices {
+		if v.Type != "n8n-nodes-base.splitInBatches" {
+			continue
+		}
+
+		bodyNodes := make(map[string]bool)
+		// BFS from output[1] edges of SplitInBatches.
+		var queue []string
+		for _, e := range w.graph.OutEdges(name) {
+			if e.SourceOutput == 1 && !e.IsBackEdge {
+				if !bodyNodes[e.Target] {
+					bodyNodes[e.Target] = true
+					queue = append(queue, e.Target)
+				}
+			}
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			for _, e := range w.graph.OutEdges(cur) {
+				if e.IsBackEdge {
+					continue
+				}
+				if e.Target == name {
+					continue // Don't include the SplitInBatches itself in its body.
+				}
+				if !bodyNodes[e.Target] {
+					bodyNodes[e.Target] = true
+					queue = append(queue, e.Target)
+				}
+			}
+		}
+		w.loopBodyNodes[name] = bodyNodes
 	}
 }
 
 // Start returns the initial set of start nodes (zero in-degree).
 func (w *Walker) Start() ([]string, error) {
-	starts, err := FindStartNodes(w.graph, w.workflow)
-	if err != nil {
-		return nil, err
-	}
+	starts := FindStartNodes(w.graph, w.workflow)
 	for _, name := range starts {
 		w.enqueue(name)
 	}
@@ -86,38 +158,95 @@ func (w *Walker) Next() (string, bool) {
 	name := w.readyQueue[0]
 	w.readyQueue = w.readyQueue[1:]
 	w.processed[name] = true
+	w.executionCount[name]++
 	return name, true
 }
 
 // EnqueueSuccessors examines the output data from a completed node and enqueues
 // downstream nodes whose input slots received data. For merge nodes, it waits
 // until all expected inputs have arrived.
+// Back-edges are handled specially for loop iteration.
 func (w *Walker) EnqueueSuccessors(nodeName string, outputData [][]manifest.NodeExecutionData) {
-	outEdges, err := GetOutgoingEdges(w.graph, nodeName)
-	if err != nil {
-		return
-	}
+	outEdges := w.graph.OutEdges(nodeName)
 
-	// Group edges by output index.
-	edgesByOutput := make(map[int][]EdgeInfo)
+	// Group edges by output index, separating forward and back edges.
+	forwardByOutput := make(map[int][]Edge)
+	var backEdges []Edge
+
 	for _, e := range outEdges {
-		edgesByOutput[e.SourceOutput] = append(edgesByOutput[e.SourceOutput], e)
+		if e.IsBackEdge {
+			backEdges = append(backEdges, e)
+		} else {
+			forwardByOutput[e.SourceOutput] = append(forwardByOutput[e.SourceOutput], e)
+		}
 	}
 
-	// For each output index with data, feed data to connected successors.
+	// Process forward edges normally.
 	for outIdx, items := range outputData {
 		if len(items) == 0 {
-			// No data on this output — skip the branch.
-			// Mark directly connected successors as potentially skippable.
-			for _, e := range edgesByOutput[outIdx] {
+			for _, e := range forwardByOutput[outIdx] {
 				w.markBranchSkipped(e.Target)
 			}
 			continue
 		}
-		for _, e := range edgesByOutput[outIdx] {
+		for _, e := range forwardByOutput[outIdx] {
 			w.feedInput(e.Target, e.DestInput, items)
 		}
 	}
+
+	// Process back-edges: accumulate results and re-enqueue loop controller.
+	for _, e := range backEdges {
+		outIdx := e.SourceOutput
+		if outIdx < len(outputData) && len(outputData[outIdx]) > 0 {
+			w.handleBackEdge(e, outputData[outIdx])
+		}
+	}
+}
+
+// handleBackEdge processes a back-edge by accumulating results and re-enqueuing
+// the SplitInBatches controller for the next iteration.
+func (w *Walker) handleBackEdge(e Edge, data []manifest.NodeExecutionData) {
+	controllerName := e.Target
+
+	ls, ok := w.loopState[controllerName]
+	if !ok {
+		return // No loop state — shouldn't happen if graph is well-formed.
+	}
+
+	// Accumulate results from this iteration.
+	ls.AccumulatedResults = append(ls.AccumulatedResults, data...)
+
+	// Reset loop body nodes for re-execution.
+	w.resetLoopBody(controllerName)
+
+	// Re-enqueue the controller with the accumulated data on its input.
+	w.feedLoopController(controllerName, e.DestInput, data)
+}
+
+// resetLoopBody clears processed/enqueued/waiting state for all loop body nodes,
+// allowing them to be re-executed in the next iteration.
+func (w *Walker) resetLoopBody(controllerName string) {
+	bodyNodes := w.loopBodyNodes[controllerName]
+	for nodeName := range bodyNodes {
+		delete(w.processed, nodeName)
+		delete(w.enqueued, nodeName)
+		delete(w.waitingInputs, nodeName)
+		delete(w.skipped, nodeName)
+	}
+}
+
+// feedLoopController feeds data to a loop controller and re-enqueues it.
+func (w *Walker) feedLoopController(controllerName string, inputIndex int, data []manifest.NodeExecutionData) {
+	// Clear controller state for re-execution.
+	delete(w.processed, controllerName)
+	delete(w.enqueued, controllerName)
+
+	if _, ok := w.waitingInputs[controllerName]; !ok {
+		w.waitingInputs[controllerName] = make(map[int][]manifest.NodeExecutionData)
+	}
+	w.waitingInputs[controllerName][inputIndex] = data
+
+	w.enqueue(controllerName)
 }
 
 // GetWaitingInput returns the collected input data for a node at a given input index.
@@ -131,6 +260,26 @@ func (w *Walker) GetWaitingInput(nodeName string, inputIndex int) []manifest.Nod
 // IsProcessed returns true if the node has been executed.
 func (w *Walker) IsProcessed(nodeName string) bool {
 	return w.processed[nodeName]
+}
+
+// GetLoopState returns the loop controller state for a SplitInBatches node.
+func (w *Walker) GetLoopState(nodeName string) *LoopControllerState {
+	return w.loopState[nodeName]
+}
+
+// SetLoopState sets the loop controller state for a SplitInBatches node.
+func (w *Walker) SetLoopState(nodeName string, ls *LoopControllerState) {
+	w.loopState[nodeName] = ls
+}
+
+// GetExecutionCount returns how many times a node has been executed.
+func (w *Walker) GetExecutionCount(nodeName string) int {
+	return w.executionCount[nodeName]
+}
+
+// MaxIterations returns the configured maximum loop iterations.
+func (w *Walker) MaxIterations() int {
+	return w.maxIterations
 }
 
 func (w *Walker) feedInput(nodeName string, inputIndex int, data []manifest.NodeExecutionData) {
@@ -177,10 +326,7 @@ func (w *Walker) isReady(nodeName string) bool {
 }
 
 func (w *Walker) allUnfilledInputsSkipped(nodeName string, inputs map[int][]manifest.NodeExecutionData, expected int) bool {
-	inEdges, err := GetIncomingEdges(w.graph, nodeName, w.workflow)
-	if err != nil {
-		return false
-	}
+	inEdges := w.graph.InEdges(nodeName)
 
 	for idx := 0; idx < expected; idx++ {
 		if data, ok := inputs[idx]; ok && len(data) > 0 {
@@ -190,6 +336,9 @@ func (w *Walker) allUnfilledInputsSkipped(nodeName string, inputs map[int][]mani
 		allSourcesDone := true
 		hasSource := false
 		for _, e := range inEdges {
+			if e.IsBackEdge {
+				continue // Ignore back-edges for merge readiness.
+			}
 			if e.DestInput == idx {
 				hasSource = true
 				if !w.processed[e.Source] && !w.skipped[e.Source] {
@@ -225,7 +374,7 @@ func (w *Walker) enqueue(name string) {
 	w.enqueued[name] = true
 	w.readyQueue = append(w.readyQueue, name)
 
-	// Sort by node position (top-left first) for deterministic v1 execution order.
+	// Sort by node position (top-left first) for deterministic execution order.
 	sort.Slice(w.readyQueue, func(i, j int) bool {
 		ni := w.nodeByName[w.readyQueue[i]]
 		nj := w.nodeByName[w.readyQueue[j]]

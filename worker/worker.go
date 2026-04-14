@@ -3,7 +3,6 @@ package worker
 import (
 	"fmt"
 
-	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	temporalworker "go.temporal.io/sdk/worker"
 
@@ -15,9 +14,6 @@ import (
 const (
 	// DefaultTaskQueue is the default Temporal task queue for n8n workflows.
 	DefaultTaskQueue = "n8n-workflow-engine"
-
-	// WorkflowName is the registered name of the Super Workflow.
-	WorkflowName = "RunN8NWorkflow"
 )
 
 // Config holds worker configuration.
@@ -30,9 +26,14 @@ type Config struct {
 
 	// Registry is the activity registry to use. If nil, a default is created.
 	Registry *registry.Registry
+
+	// DispatchConfig controls child workflow dispatch. If nil, all non-logic
+	// nodes are dispatched as activities.
+	DispatchConfig *engine.DispatchConfig
 }
 
-// New creates and configures a Temporal worker with the n8n workflow engine.
+// New creates and configures a standalone Temporal worker with the n8n workflow engine.
+// For embedding into an existing worker, use engine.RegisterEngine() instead.
 func New(cfg Config) (temporalworker.Worker, client.Client, error) {
 	if cfg.TemporalAddress == "" {
 		cfg.TemporalAddress = "localhost:7233"
@@ -58,21 +59,13 @@ func New(cfg Config) (temporalworker.Worker, client.Client, error) {
 	// Create Temporal worker.
 	w := temporalworker.New(c, cfg.TaskQueue, temporalworker.Options{})
 
-	// Register the Super Workflow.
-	w.RegisterWorkflow(engine.RunN8NWorkflow)
-
-	// Register noop fallback activity.
-	w.RegisterActivityWithOptions(activities.NoopActivity, activity.RegisterOptions{
-		Name: registry.ActivityNameFor("n8n-nodes-base.noOp"),
-	})
-
-	// Register each custom activity handler from the registry.
-	for _, nodeType := range reg.RegisteredTypes() {
-		fn, _ := reg.Lookup(nodeType)
-		w.RegisterActivityWithOptions(fn, activity.RegisterOptions{
-			Name: registry.ActivityNameFor(nodeType),
-		})
+	// Delegate to RegisterEngine for workflow + activity registration.
+	var opts []engine.EngineOption
+	opts = append(opts, engine.WithRegistry(reg))
+	if cfg.DispatchConfig != nil {
+		opts = append(opts, engine.WithDispatchConfig(cfg.DispatchConfig))
 	}
+	engine.RegisterEngine(w, opts...)
 
 	return w, c, nil
 }

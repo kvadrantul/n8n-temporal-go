@@ -1,0 +1,100 @@
+{
+  "id": "wf-filter-set-001",
+  "name": "Filter Set Pipeline",
+  "nodes": [
+    {
+      "id": "node-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "parameters": {}
+    },
+    {
+      "id": "node-filter",
+      "name": "Filter Active",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [450, 300],
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "status",
+              "operation": "equals",
+              "value2": "active"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "node-set",
+      "name": "Add Processed Flag",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3,
+      "position": [650, 200],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "name": "processed",
+              "value": "true",
+              "type": "boolean"
+            },
+            {
+              "name": "processedAt",
+              "value": "2026-01-01",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "node-result",
+      "name": "Result",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [850, 200],
+      "parameters": {}
+    },
+    {
+      "id": "node-discarded",
+      "name": "Discarded",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [650, 400],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [{"node": "Filter Active", "type": "main", "index": 0}]
+      ]
+    },
+    "Filter Active": {
+      "main": [
+        [{"node": "Add Processed Flag", "type": "main", "index": 0}],
+        [{"node": "Discarded", "type": "main", "index": 0}]
+      ]
+    },
+    "Add Processed Flag": {
+      "main": [
+        [{"node": "Result", "type": "main", "index": 0}]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {
+    "Manual Trigger": [
+      {"json": {"name": "Alice", "status": "active"}},
+      {"json": {"name": "Bob", "status": "inactive"}},
+      {"json": {"name": "Charlie", "status": "active"}}
+    ]
+  }
+}
