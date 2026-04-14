@@ -1,0 +1,88 @@
+{
+  "id": "wf-switch-001",
+  "name": "Switch Branch",
+  "nodes": [
+    {
+      "id": "node-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "parameters": {}
+    },
+    {
+      "id": "node-switch",
+      "name": "Switch",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [450, 300],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": [
+                {
+                  "leftValue": "status",
+                  "operator": "equals",
+                  "rightValue": "active"
+                }
+              ]
+            },
+            {
+              "conditions": [
+                {
+                  "leftValue": "status",
+                  "operator": "equals",
+                  "rightValue": "pending"
+                }
+              ]
+            }
+          ]
+        },
+        "fallbackOutput": 2
+      }
+    },
+    {
+      "id": "node-active",
+      "name": "Active Handler",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [650, 150],
+      "parameters": {}
+    },
+    {
+      "id": "node-pending",
+      "name": "Pending Handler",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [650, 300],
+      "parameters": {}
+    },
+    {
+      "id": "node-fallback",
+      "name": "Fallback Handler",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [650, 450],
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [{"node": "Switch", "type": "main", "index": 0}]
+      ]
+    },
+    "Switch": {
+      "main": [
+        [{"node": "Active Handler", "type": "main", "index": 0}],
+        [{"node": "Pending Handler", "type": "main", "index": 0}],
+        [{"node": "Fallback Handler", "type": "main", "index": 0}]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
